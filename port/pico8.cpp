@@ -45,6 +45,20 @@ extern uint32_t pico8_prof_gc_cycles, pico8_prof_gc_steps, pico8_prof_hooks;
 #include <atomic>
 #include <chrono>
 #include <cstring>
+
+// On the ESP32-P4 (the Tab5) the internal heap also hands out the LP SRAM once
+// the HP SRAM is fragmented (CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP), and
+// code runs several times slower on a stack or buffer there. So there: the task
+// stacks in PSRAM (cached, as fast as the HP SRAM) and the audio buffers from
+// the HP SRAM only (MALLOC_CAP_DMA: all of it is, the LP SRAM is not). Elsewhere
+// internal RAM as before (PSRAM is much slower on the S3).
+#if CONFIG_IDF_TARGET_ESP32P4
+#define P8_STACK_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define P8_FAST_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT)
+#else
+#define P8_STACK_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#define P8_FAST_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#endif
 #include <thread>
 
 extern "C" {
@@ -392,9 +406,11 @@ void init_pico8(const std::string& rom_filename, uint8_t* romdata, size_t rom_da
   if (!s_audioMutex) {
     s_audioMutex = xSemaphoreCreateMutex();
   }
-  s_audioMono = (int16_t*)heap_caps_malloc(AUDIO_CHUNK * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  s_audioStereo = (int16_t*)heap_caps_malloc(AUDIO_CHUNK * 2 * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  s_cartStack = (StackType_t*)heap_caps_malloc(CART_TASK_STACK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  s_audioMono = (int16_t*)heap_caps_malloc(AUDIO_CHUNK * sizeof(int16_t), P8_FAST_CAPS);
+  s_audioStereo = (int16_t*)heap_caps_malloc(AUDIO_CHUNK * 2 * sizeof(int16_t), P8_FAST_CAPS);
+  s_cartStack = (StackType_t*)heap_caps_malloc(CART_TASK_STACK, P8_STACK_CAPS);
+  // (a task control block must be internal: FreeRTOS reaches it from contexts
+  // where PSRAM may not be)
   s_cartTcb = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!s_audioMono || !s_audioStereo || !s_cartStack || !s_cartTcb || !s_audioMutex) {
     fmt::print("[PICO8] ERROR: out of internal memory\n");
@@ -413,7 +429,8 @@ void init_pico8(const std::string& rom_filename, uint8_t* romdata, size_t rom_da
   // emulator (menu, display path, SD) a reserve and hand Lua the rest
   {
     constexpr size_t INTERNAL_RESERVE = 48 * 1024;
-    const size_t freeInternal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    // (the memory the slabs come from: on the P4 not the LP SRAM, see P8_FAST_CAPS)
+    const size_t freeInternal = heap_caps_get_free_size(P8_FAST_CAPS);
     const size_t budget = freeInternal > INTERNAL_RESERVE ? freeInternal - INTERNAL_RESERVE : 0;
     p8_lua_alloc_set_internal_budget(budget);
     fmt::print("[PICO8] Lua internal-SRAM budget {} B\n", budget);
@@ -428,7 +445,8 @@ void init_pico8(const std::string& rom_filename, uint8_t* romdata, size_t rom_da
   // the cart on core 0 (with the emulator loop, which outranks it), audio on core 1
   s_cartTask = xTaskCreateStaticPinnedToCore(cartTask, "pico8", CART_TASK_STACK, nullptr, CART_TASK_PRIO,
                                              s_cartStack, s_cartTcb, 0);
-  if (xTaskCreatePinnedToCore(audioTask, "pico8_snd", 4096, nullptr, 6, &s_audioTask, 1) != pdPASS) {
+  if (xTaskCreatePinnedToCoreWithCaps(audioTask, "pico8_snd", 4096, nullptr, 6, &s_audioTask, 1, P8_STACK_CAPS) !=
+      pdPASS) {
     s_audioTask = nullptr;
     s_audioRun = false;
     s_audioTaskDone = true;
@@ -601,7 +619,13 @@ void deinit_pico8() {
   s_audioRun = false;
   waitFor(s_audioTaskDone, 500);
   if (s_audioTask) {
-    vTaskDelete(s_audioTask);
+    // it parks itself once done (done is set just before): then free it
+    for (int i = 0; i < 100 && eTaskGetState(s_audioTask) != eSuspended; i++) {
+      vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    if (eTaskGetState(s_audioTask) == eSuspended) {
+      vTaskDeleteWithCaps(s_audioTask);
+    }
     s_audioTask = nullptr;
   }
   vTaskDelay(pdMS_TO_TICKS(5));

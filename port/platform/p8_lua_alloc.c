@@ -18,6 +18,16 @@
 #include <string.h>
 #include <stdlib.h>
 #include "esp_heap_caps.h"
+#include "sdkconfig.h"
+
+/* The slabs' internal memory: on the ESP32-P4 the HP SRAM only (MALLOC_CAP_DMA:
+ * all of it is, the LP SRAM the internal heap also hands out is not, and the
+ * interpreter runs several times slower on objects there); see pico8.cpp. */
+#if CONFIG_IDF_TARGET_ESP32P4
+#define P8_SLAB_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT)
+#else
+#define P8_SLAB_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#endif
 
 #define SLAB_BYTES (64 * 1024)
 #define INTERNAL_SLAB_BYTES (16 * 1024) /* small, so they fit a fragmented internal heap */
@@ -55,7 +65,7 @@ static void *small_alloc(size_t n)
         if (s_num_slabs >= MAX_SLABS)
             return NULL;
         if (s_internal_used + INTERNAL_SLAB_BYTES <= s_internal_budget) {
-            slab = heap_caps_malloc(INTERNAL_SLAB_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            slab = heap_caps_malloc(INTERNAL_SLAB_BYTES, P8_SLAB_CAPS);
             if (slab)
                 s_internal_used += INTERNAL_SLAB_BYTES;
             else
