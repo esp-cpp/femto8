@@ -2349,9 +2349,11 @@ static int pico8_prof_wrapper(lua_State *L)
 {
     lua_CFunction fn = (lua_CFunction)lua_touserdata(L, lua_upvalueindex(1));
     pico8_prof_entry_t *e = &pico8_prof[lua_tointeger(L, lua_upvalueindex(2))];
+    uint32_t i0 = p8_instret();
     uint32_t t0 = esp_cpu_get_cycle_count();
     int ret = fn(L);
     e->cycles += esp_cpu_get_cycle_count() - t0;
+    e->instrs += p8_instret() - i0;
     e->calls++;
     return ret;
 }

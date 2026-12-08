@@ -195,39 +195,95 @@ static inline void draw_line(int x0, int y0, int x1, int y1, int col, int fillp)
     }
 }
 
+/* draw_hline()'s fast path, set up once and then used for any number of spans
+ * (ovalfill / circfill draw one per row): the camera, clip, colour and fill
+ * pattern resolved once. hline_fast_init() is false when the fast path does not
+ * apply (per-call attributes, the secondary palette, a read/write mask, or a
+ * fill pattern with the clip off the screen); then draw pixel by pixel. */
+typedef struct {
+    int cx, cy, cx0, cy0, cx1, cy1;
+    uint8_t *screen;
+    unsigned pattern;
+    bool transparent;
+    uint8_t pix, on_pix, off_pix;
+    /* the screen does not overlap the draw state (0x5f00-0x5fff) the setup
+     * read, so the setup holds for later spans too */
+    bool reusable;
+} hline_fast_t;
+
+static inline bool hline_fast_init(hline_fast_t *h, int col)
+{
+    if ((col & 0x1000) || (m_memory[MEMORY_FILLP_ATTR] & 4) || m_memory[MEMORY_RW_MASK] != 0xff)
+        return false;
+    h->pattern = m_memory[MEMORY_FILLP] | (m_memory[MEMORY_FILLP + 1] << 8);
+    if (h->pattern != 0 && (m_memory[MEMORY_CLIPRECT + 2] > P8_WIDTH || m_memory[MEMORY_CLIPRECT + 3] > P8_HEIGHT))
+        return false;
+    camera_get(&h->cx, &h->cy);
+    clip_get(&h->cx0, &h->cy0, &h->cx1, &h->cy1);
+    const int c = (col == -1) ? pencolor_get() : col;
+    const int base = gfx_addr_remap(MEMORY_SCREEN);
+    h->screen = &m_memory[base];
+    h->reusable = base + MEMORY_SCREEN_SIZE <= 0x5f00 || base >= 0x6000;
+    h->transparent = (m_memory[MEMORY_FILLP_ATTR] & 1) != 0;
+    h->pix = color_get(PALTYPE_DRAW, c & 0xf) & 0xf;
+    h->off_pix = h->pix;
+    h->on_pix = color_get(PALTYPE_DRAW, (c >> 4) & 0xf) & 0xf;
+    return true;
+}
+
+static inline void hline_fast_span(const hline_fast_t *h, int x0, int y, int x1)
+{
+    y -= h->cy;
+    if (y < h->cy0 || y >= h->cy1)
+        return;
+    x0 -= h->cx;
+    x1 -= h->cx;
+    if (x0 < h->cx0) x0 = h->cx0;
+    if (x1 >= h->cx1) x1 = h->cx1 - 1;
+    if (x0 > x1)
+        return;
+    uint8_t *row = h->screen + y * 64;
+    if (h->pattern != 0) {
+        /* A fill pattern (the clip is on the screen, see above): as
+         * pixel_set() -- the pattern bit of the pixel (screen x, y) picks
+         * the colour's high nibble, else its low one; with the
+         * transparency attribute the high one is not drawn. */
+        const unsigned row_bits = (h->pattern >> (((3 - y) & 3) * 4)) & 0xf;
+        for (int x = x0; x <= x1; x++) {
+            const bool on = ((row_bits >> ((3 - x) & 3)) & 1) != 0;
+            if (on && h->transparent)
+                continue;
+            const uint8_t pix = on ? h->on_pix : h->off_pix;
+            uint8_t *p = &row[x >> 1];
+            *p = (x & 1) ? (uint8_t)((pix << 4) | (*p & 0x0f)) : (uint8_t)((*p & 0xf0) | pix);
+        }
+        return;
+    }
+    const uint8_t pix = h->pix;
+    int x = x0;
+    if (x & 1) {
+        row[x >> 1] = (uint8_t)((pix << 4) | (row[x >> 1] & 0x0f));
+        x++;
+    }
+    /* the whole bytes in between: two pixels each */
+    const int bytes = (x1 - x + 1) >> 1;
+    if (bytes > 0) {
+        memset(&row[x >> 1], pix | (pix << 4), bytes);
+        x += bytes * 2;
+    }
+    if (x <= x1)
+        row[x >> 1] = (uint8_t)((row[x >> 1] & 0xf0) | pix);
+}
+
 static inline void draw_hline(int x0, int y, int x1, int col, int fillp)
 {
-    /* Fast path for the common case -- no per-call attributes, no fill
-     * pattern, no secondary palette, default read/write mask: resolve the
-     * camera, clip and palette once and write the screen nibbles directly.
+    /* Fast path for the common case -- no per-call attributes, no secondary
+     * palette, default read/write mask: resolve the camera, clip and palette
+     * once and write the screen nibbles directly (see hline_fast_init).
      * Everything else goes through pixel_set() exactly as before. */
-    if (!(col & 0x1000) && m_memory[MEMORY_FILLP] == 0 && m_memory[MEMORY_FILLP + 1] == 0 &&
-        !(m_memory[MEMORY_FILLP_ATTR] & 4) && m_memory[MEMORY_RW_MASK] == 0xff)
-    {
-        int cx, cy, cx0, cy0, cx1, cy1;
-        camera_get(&cx, &cy);
-        clip_get(&cx0, &cy0, &cx1, &cy1);
-        y -= cy;
-        if (y < cy0 || y >= cy1)
-            return;
-        x0 -= cx;
-        x1 -= cx;
-        if (x0 < cx0) x0 = cx0;
-        if (x1 >= cx1) x1 = cx1 - 1;
-        if (x0 > x1)
-            return;
-        int c = (col == -1) ? pencolor_get() : col;
-        uint8_t pix = color_get(PALTYPE_DRAW, c & 0xf) & 0xf;
-        uint8_t *row = &m_memory[gfx_addr_remap(MEMORY_SCREEN) + y * 64];
-        int x = x0;
-        if (x & 1) {
-            row[x >> 1] = (uint8_t)((pix << 4) | (row[x >> 1] & 0x0f));
-            x++;
-        }
-        for (; x + 1 <= x1; x += 2)
-            row[x >> 1] = (uint8_t)(pix | (pix << 4));
-        if (x <= x1)
-            row[x >> 1] = (uint8_t)((row[x >> 1] & 0xf0) | pix);
+    hline_fast_t h;
+    if (hline_fast_init(&h, col)) {
+        hline_fast_span(&h, x0, y, x1);
         return;
     }
     for (int x=x0;x<=x1;x++)
@@ -309,8 +365,12 @@ static inline void draw_ovalfill_mask(int xc, int yc, int xr, int yr, int col, i
         int rows = 2 * yr + 1;
         for (int i = 0; i < rows; i++) ext[i] = -1;
         #define OVAL_EXT(row, half) do { int rr = (row) + yr; if (rr >= 0 && rr < rows && (half) > ext[rr]) ext[rr] = (half); } while (0)
-        OVAL_EXT(y * yr / r, x * xr / r); OVAL_EXT(-(y * yr / r), x * xr / r);
-        OVAL_EXT(x * yr / r, y * xr / r); OVAL_EXT(-(x * yr / r), y * xr / r);
+        /* v * s / r, exactly, without the division when s is r (v * r / r is
+         * v): r is the larger radius, so one axis -- both, for a circle --
+         * never divides (a division is ~35 cycles on the P4's RISC-V cores) */
+        #define OVAL_SCALE(v, s) ((s) == r ? (v) : (v) * (s) / r)
+        OVAL_EXT(OVAL_SCALE(y, yr), OVAL_SCALE(x, xr)); OVAL_EXT(-OVAL_SCALE(y, yr), OVAL_SCALE(x, xr));
+        OVAL_EXT(OVAL_SCALE(x, yr), OVAL_SCALE(y, xr)); OVAL_EXT(-OVAL_SCALE(x, yr), OVAL_SCALE(y, xr));
         while (y >= x)
         {
             x++;
@@ -321,13 +381,21 @@ static inline void draw_ovalfill_mask(int xc, int yc, int xr, int yr, int col, i
             }
             else
                 d = d + 4 * x + 6;
-            OVAL_EXT(y * yr / r, x * xr / r); OVAL_EXT(-(y * yr / r), x * xr / r);
-            OVAL_EXT(x * yr / r, y * xr / r); OVAL_EXT(-(x * yr / r), y * xr / r);
+            OVAL_EXT(OVAL_SCALE(y, yr), OVAL_SCALE(x, xr)); OVAL_EXT(-OVAL_SCALE(y, yr), OVAL_SCALE(x, xr));
+            OVAL_EXT(OVAL_SCALE(x, yr), OVAL_SCALE(y, xr)); OVAL_EXT(-OVAL_SCALE(x, yr), OVAL_SCALE(y, xr));
         }
+        #undef OVAL_SCALE
         #undef OVAL_EXT
+        /* (the spans share one fast-path setup when it applies) */
+        hline_fast_t h;
+        const bool fast = hline_fast_init(&h, col) && h.reusable;
         for (int i = 0; i < rows; i++)
-            if (ext[i] >= 0)
-                draw_hline(xc - ext[i], yc + i - yr, xc + ext[i], col, fillp);
+            if (ext[i] >= 0) {
+                if (fast)
+                    hline_fast_span(&h, xc - ext[i], yc + i - yr, xc + ext[i]);
+                else
+                    draw_hline(xc - ext[i], yc + i - yr, xc + ext[i], col, fillp);
+            }
         return;
     }
 
@@ -522,6 +590,44 @@ static inline void draw_scaled_sprite(int sx, int sy, int sw, int sh, int dx, in
     if (x_end > dw) x_end = dw;
     if (y_end > dh) y_end = dh;
 
+    /* Fast path (no fill pattern on sprites, default read/write mask, the
+     * clip on the screen): the same source pixel and palette test as below,
+     * the divisions done once per row / column and the screen nibble written
+     * directly instead of through pixel_set() (whose camera, clip and
+     * fill-pattern checks the ranges above already settle). */
+    if (!(m_memory[MEMORY_FILLP_ATTR] & 2) && m_memory[MEMORY_RW_MASK] == 0xff &&
+        clip_x1 <= P8_WIDTH && clip_y1 <= P8_HEIGHT && x_end - x_begin <= P8_WIDTH)
+    {
+        if (x_begin >= x_end || y_begin >= y_end)
+            return;
+        int src_xs[P8_WIDTH];
+        for (int x = x_begin; x < x_end; x++)
+            src_xs[x - x_begin] = sx + (flip_x ? (sw - 1 - (x * sw) / dw) : (x * sw) / dw);
+        const uint8_t *pal = &m_memory[MEMORY_PALETTES + PALTYPE_DRAW * 16];
+        const int sheet = gfx_addr_remap(MEMORY_SPRITES);
+        uint8_t *screen = &m_memory[gfx_addr_remap(MEMORY_SCREEN)];
+        for (int y = y_begin; y < y_end; y++)
+        {
+            const int src_y = sy + (flip_y ? (sh - 1 - (y * sh) / dh) : (y * sh) / dh);
+            uint8_t *drow = screen + (dy + y - cam_y) * 64;
+            for (int x = x_begin; x < x_end; x++)
+            {
+                const int src_x = src_xs[x - x_begin];
+                /* (gfx_get: 0 off the sheet, which reaches to 128 inclusive) */
+                const uint8_t index = (src_x < 0 || src_y < 0 || src_x > P8_WIDTH || src_y > P8_HEIGHT) ? 0
+                    : ((src_x & 1) ? m_memory[sheet + (src_x >> 1) + src_y * 64] >> 4
+                                   : m_memory[sheet + (src_x >> 1) + src_y * 64] & 0xf);
+                const uint8_t color = pal[index & 0xf];
+                if (color & 0xf0)
+                    continue; /* transparent */
+                const int px = dx + x - cam_x;
+                uint8_t *p = &drow[px >> 1];
+                *p = (px & 1) ? (uint8_t)((color << 4) | (*p & 0x0f)) : (uint8_t)((*p & 0xf0) | color);
+            }
+        }
+        return;
+    }
+
     for (int y = y_begin; y < y_end; y++)
     {
         for (int x = x_begin; x < x_end; x++)
@@ -549,9 +655,14 @@ static inline void draw_sprite(int n, int left, int top, bool flip_x, bool flip_
      * map() draws 256 of these per call, so this is most of map()/spr(). The
      * result is identical: the draw palette's high nibble is the transparency
      * flag, exactly as pixel_set() applies it. */
+    /* (a fill pattern does not apply to sprites unless the fill-sprites
+     * attribute is set, as in pixel_set(); with one set, the clip rectangle
+     * must also be on the screen, which this path assumes -- pixel_set()
+     * would write a column 128 into the next row) */
     if (n >= 0 && n < 256 && /* only sprite ids inside the 128x128 sheet; others take the bounds-checked path */
-        m_memory[MEMORY_FILLP] == 0 && m_memory[MEMORY_FILLP + 1] == 0 &&
-        !(m_memory[MEMORY_FILLP_ATTR] & 2) && m_memory[MEMORY_RW_MASK] == 0xff)
+        !(m_memory[MEMORY_FILLP_ATTR] & 2) && m_memory[MEMORY_RW_MASK] == 0xff &&
+        ((m_memory[MEMORY_FILLP] == 0 && m_memory[MEMORY_FILLP + 1] == 0) ||
+         (m_memory[MEMORY_CLIPRECT + 2] <= P8_WIDTH && m_memory[MEMORY_CLIPRECT + 3] <= P8_HEIGHT)))
     {
         int cx, cy, clip_x0, clip_y0, clip_x1, clip_y1;
         camera_get(&cx, &cy);
@@ -577,7 +688,37 @@ static inline void draw_sprite(int n, int left, int top, bool flip_x, bool flip_
             const int fy = flip_y ? (SPRITE_HEIGHT - 1 - y) : y;
             const uint8_t *srow = sprites + (sy + fy) * 64;
             uint8_t *drow = screen + (dt + y) * 64;
-            for (int x = xs; x < xe; x++)
+            int x = xs;
+            if (!flip_x && !(dl & 1))
+            {
+                /* (the source and destination pixel pairs line up -- sx and
+                 * dl are even -- so the same writes two pixels a byte; a
+                 * leading odd pixel and a trailing one go below) */
+                if (x & 1)
+                {
+                    const uint8_t v = srow[(sx + x) >> 1];
+                    const uint8_t col = pal[v >> 4];
+                    if (!(col & 0xf0))
+                    {
+                        uint8_t *p = &drow[(dl + x) >> 1];
+                        *p = (uint8_t)((col << 4) | (*p & 0x0f));
+                    }
+                    x++;
+                }
+                for (; x + 1 < xe; x += 2)
+                {
+                    const uint8_t v = srow[(sx + x) >> 1];
+                    const uint8_t lo = pal[v & 0xf], hi = pal[v >> 4];
+                    uint8_t *p = &drow[(dl + x) >> 1];
+                    if (!((lo | hi) & 0xf0))
+                        *p = (uint8_t)((lo & 0x0f) | (hi << 4));
+                    else if (!(lo & 0xf0))
+                        *p = (uint8_t)((*p & 0xf0) | (lo & 0x0f));
+                    else if (!(hi & 0xf0))
+                        *p = (uint8_t)((hi << 4) | (*p & 0x0f));
+                }
+            }
+            for (; x < xe; x++)
             {
                 const int fx = sx + (flip_x ? (SPRITE_WIDTH - 1 - x) : x);
                 const uint8_t v = srow[fx >> 1];

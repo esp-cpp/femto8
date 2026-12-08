@@ -1176,7 +1176,7 @@ void luaC_forcestep (lua_State *L) {
 */
 #ifdef PICO8_PROFILE
 #include "esp_cpu.h"
-uint32_t pico8_prof_gc_cycles, pico8_prof_gc_steps;
+uint32_t pico8_prof_gc_cycles, pico8_prof_gc_steps, pico8_prof_gc_max;
 #endif
 void luaC_step (lua_State *L) {
   global_State *g = G(L);
@@ -1188,6 +1188,7 @@ void luaC_step (lua_State *L) {
 #ifdef PICO8_PROFILE
   pico8_prof_gc_cycles += esp_cpu_get_cycle_count() - t0;
   pico8_prof_gc_steps++;
+  if (esp_cpu_get_cycle_count() - t0 > pico8_prof_gc_max) pico8_prof_gc_max = esp_cpu_get_cycle_count() - t0;
 #endif
 }
 
@@ -1227,6 +1228,7 @@ void luaC_fullgc (lua_State *L, int isemergency) {
 #ifdef PICO8_PROFILE
   pico8_prof_gc_cycles += esp_cpu_get_cycle_count() - t0;
   pico8_prof_gc_steps++;
+  if (esp_cpu_get_cycle_count() - t0 > pico8_prof_gc_max) pico8_prof_gc_max = esp_cpu_get_cycle_count() - t0;
 #endif
   setpause(g, gettotalbytes(g));
   if (!isemergency)   /* do not run finalizers during emergency GC */
