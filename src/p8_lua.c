@@ -2582,7 +2582,7 @@ void lua_register_functions(lua_State *L)
 }
 
 #ifdef PICO8_PROFILE
-uint32_t pico8_prof_hooks; /* x3000 = Lua VM instructions executed */
+uint32_t pico8_prof_hooks; /* x P8_LUA_PUMP_EVERY = loop back-edges and calls */
 #endif
 static void lua_event_pump_hook(lua_State *L, lua_Debug *ar)
 {
@@ -2635,8 +2635,9 @@ int lua_load_api()
     p8_state_init(L); /* save states: the permanent objects, by name */
 #endif
 
-    // Set debug hook to pump events every ~3000 instructions
-    lua_sethook(L, lua_event_pump_hook, LUA_MASKCOUNT, 3000);
+    // Pump events every P8_LUA_PUMP_EVERY loop back-edges and Lua calls (the
+    // VM counts those for LUA_MASKCOUNT, see countexec in lvm.c)
+    lua_sethook(L, lua_event_pump_hook, LUA_MASKCOUNT, P8_LUA_PUMP_EVERY);
 
     return 0;
 }

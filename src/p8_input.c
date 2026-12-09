@@ -167,7 +167,8 @@ void p8_init_input(void)
 void p8_pump_events(void)
 {
 #if defined(FEMTO8_ESPBOX)
-    /* called from the Lua instruction hook: the VM is at a safe point, so
+    /* called from the Lua count hook (at loop back-edges and calls, see
+     * lvm.c countexec): the VM is at a safe point, so
      * this is where the emulator menu pauses the cart and where a quit
      * requested from outside unwinds it */
     p8_espbox_pump();
