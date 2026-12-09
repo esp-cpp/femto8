@@ -4,7 +4,8 @@
 // pacing) and returns only when the cart ends, so the cart runs in its own
 // FreeRTOS task and run_pico8_rom() just paces the emulator loop. The platform
 // seams femto8 exposes (p8_espbox.h) are small: a frame of palette indices to
-// present, the buttons, and a pump called from the Lua instruction hook —
+// present, the buttons, and a pump called from the Lua count hook (at loop
+// back-edges and calls) —
 // which is where the emulator menu pauses the cart and where a quit from the
 // menu unwinds it (p8_quit() longjmps out of the interpreter exactly the way
 // femto8's own escape key does).
@@ -510,8 +511,8 @@ void run_pico8_rom() {
       }
       for (int a = 0; a < n; a++) for (int b = a + 1; b < n; b++)
         if (pico8_prof[order[b]].cycles > pico8_prof[order[a]].cycles) std::swap(order[a], order[b]);
-      std::string line = fmt::format("[PICO8] profile: lua {:.2f} Minstr/s, gc {:.0f}%/{} steps, api {:.0f}% ",
-                                     double(pico8_prof_hooks) * 3000.0 / (double(now - s_lastReportUs) / 1e6) / 1e6,
+      std::string line = fmt::format("[PICO8] profile: lua {:.0f}k loops+calls/s, gc {:.0f}%/{} steps, api {:.0f}% ",
+                                     double(pico8_prof_hooks) * P8_LUA_PUMP_EVERY / (double(now - s_lastReportUs) / 1e6) / 1e3,
                                      100.0 * double(pico8_prof_gc_cycles) / elapsedCycles, pico8_prof_gc_steps,
                                      100.0 * double(apiTotal) / elapsedCycles);
       pico8_prof_gc_cycles = pico8_prof_gc_steps = pico8_prof_hooks = 0;

@@ -6,6 +6,10 @@
  */
 
 #ifndef P8_LUA_H
+/* the event pump (pause, quit) runs every this many loop back-edges and Lua
+ * calls: about as often as the 3000 instructions it used to count (Cattle
+ * Crisis runs ~19 instructions per back-edge or call) */
+#define P8_LUA_PUMP_EVERY 150
 #ifdef PICO8_PROFILE
 #include <stdint.h>
 typedef struct { const char *name; uint32_t cycles; uint32_t calls; uint32_t instrs; } pico8_prof_entry_t;
