@@ -104,6 +104,27 @@ static inline bool get_font_pixel(int char_index, int x, int y, bool use_custom_
     }
 }
 
+/* get_font_pixel(char_index, x, y, use_custom_font) for x = 0..7 as the bits
+ * of a byte (x = bit x), for 0 <= char_index < 256 and 0 <= y < 8: a custom
+ * font glyph's row is a byte; the built-in font is a 4-bit image (128x128,
+ * colour 7 = set) whose glyph rows are 4 bytes at an even x */
+static inline uint8_t font_row_bits(int char_index, int y, bool use_custom_font)
+{
+    if (use_custom_font && char_index >= 16) {
+        int offset = MEMORY_FONT + 128 + (char_index - 16) * 8 + y;
+        return offset < MEMORY_FONT + MEMORY_FONT_SIZE ? m_memory[offset] : 0;
+    }
+    const int sx = (char_index % 16) * 8;
+    const int sy = (char_index / 16) * 8 + y;
+    const uint8_t *row = (const uint8_t *)font_map + (sx >> 1) + sy * 64;
+    uint8_t bits = 0;
+    for (int b = 0; b < 4; b++) {
+        if ((row[b] & 0xf) == 7) bits |= (uint8_t)(1u << (2 * b));
+        if ((row[b] >> 4) == 7) bits |= (uint8_t)(1u << (2 * b + 1));
+    }
+    return bits;
+}
+
 static inline void draw_char_styled(int n, int left, int top, int fg, int bg, print_state_t *state)
 {
     int x_offset = 0;
@@ -129,12 +150,51 @@ static inline void draw_char_styled(int n, int left, int top, int fg, int bg, pr
     int outline_dx[] = {-1, 0, 1, -1, 1, -1, 0, 1};
     int outline_dy[] = {-1, -1, -1, 0, 0, 1, 1, 1};
 
+    /* pixel_set(px, py, c, 0, DRAWTYPE_DEFAULT) for the default draw type,
+     * which never applies a fill pattern or the secondary palette: with the
+     * default read/write mask and the clip on the screen it is the camera, the
+     * clip test and one palette read, so those are read once per character */
+    int cam_x, cam_y, clip_x0, clip_y0, clip_x1, clip_y1;
+    camera_get(&cam_x, &cam_y);
+    clip_get(&clip_x0, &clip_y0, &clip_x1, &clip_y1);
+    const bool fast = m_memory[MEMORY_RW_MASK] == 0xff && clip_x1 <= P8_WIDTH && clip_y1 <= P8_HEIGHT;
+    const uint8_t *draw_pal = &m_memory[MEMORY_PALETTES + PALTYPE_DRAW * 16];
+    uint8_t *screen = &m_memory[gfx_addr_remap(MEMORY_SCREEN)];
+    /* The glyph's pixels (invert applied) for the rows and columns the loops
+     * below read -- with an outline, also each lit pixel's neighbours inside
+     * the 8x8 cell -- looked up once instead of per pixel and per neighbour.
+     * Rows from 8 on, and a custom font in memory the screen could overwrite
+     * while this character is drawn, read the font as before. */
+    const bool custom_font = state->use_custom_font;
+    const int screen_base = gfx_addr_remap(MEMORY_SCREEN);
+    /* (a custom font's glyphs 16-255 are read from MEMORY_FONT + 128 on, 8
+     * bytes each, see get_font_pixel: 0x5680-0x5dff, below the usual screen) */
+    const int font_read_end = MEMORY_FONT + 128 + (256 - 16) * 8;
+    const bool glyph_cached = n >= 0 && n < 256 &&
+                              (!custom_font || screen_base + MEMORY_SCREEN_SIZE <= MEMORY_FONT ||
+                               screen_base >= font_read_end);
+    uint8_t glyph[8] = {0};
+    if (glyph_cached) {
+        int gh = state->char_h + (state->outline_enabled ? 1 : 0);
+        if (gh > 8) gh = 8;
+        const uint8_t inv = state->invert ? 0xff : 0;
+        for (int gy = 0; gy < gh; gy++)
+            glyph[gy] = font_row_bits(n, gy, custom_font) ^ inv;
+    }
+#define GLYPH_PIXEL(gx_, gy_) ((glyph_cached && (gy_) < 8) ? ((glyph[(gy_)] >> (gx_)) & 1) != 0 \
+                                                       : (get_font_pixel(n, (gx_), (gy_), custom_font) != state->invert))
+#define PUT_PIXEL(px_, py_, c_) do { \
+        if (!fast) { pixel_set((px_), (py_), (c_), 0, DRAWTYPE_DEFAULT); break; } \
+        const int sx_ = (px_) - cam_x, sy_ = (py_) - cam_y; \
+        if (sx_ < clip_x0 || sx_ >= clip_x1 || sy_ < clip_y0 || sy_ >= clip_y1) break; \
+        const uint8_t pix_ = draw_pal[(((c_) == -1) ? pencolor_get() : (c_)) & 0xf] & 0xf; \
+        uint8_t *p_ = &screen[(sx_ >> 1) + sy_ * 64]; \
+        *p_ = (sx_ & 1) ? (uint8_t)((pix_ << 4) | (*p_ & 0x0f)) : (uint8_t)((*p_ & 0xf0) | pix_); \
+    } while (0)
+
     for (int y = 0; y < state->char_h; y++) {
         for (int x = 0; x < render_width; x++) {
-            bool is_fg = get_font_pixel(n, x, y, state->use_custom_font);
-
-            if (state->invert)
-                is_fg = !is_fg;
+            const bool is_fg = GLYPH_PIXEL(x, y);
 
             int colour = is_fg ? fg : bg;
             if (colour == -1 && !is_fg) continue;
@@ -146,11 +206,8 @@ static inline void draw_char_styled(int n, int left, int top, int fg, int bg, pr
                         int ny = y + outline_dy[nb];
 
                         bool neighbour_is_fg = false;
-                        if (nx >= 0 && nx < 8 && ny >= 0 && ny < 8) {
-                            neighbour_is_fg = get_font_pixel(n, nx, ny, state->use_custom_font);
-                            if (state->invert)
-                                neighbour_is_fg = !neighbour_is_fg;
-                        }
+                        if (nx >= 0 && nx < 8 && ny >= 0 && ny < 8)
+                            neighbour_is_fg = GLYPH_PIXEL(nx, ny);
 
                         if (!neighbour_is_fg) {
                             for (int dy = 0; dy < scale_y; dy++) {
@@ -159,7 +216,7 @@ static inline void draw_char_styled(int n, int left, int top, int fg, int bg, pr
                                         continue;
                                     int px = left + x_offset + x * scale_x + dx + outline_dx[nb];
                                     int py = top + y_offset + y * scale_y + dy + outline_dy[nb];
-                                    pixel_set(px, py, state->outline_colour, 0, DRAWTYPE_DEFAULT);
+                                    PUT_PIXEL(px, py, state->outline_colour);
                                 }
                             }
                         }
@@ -175,12 +232,14 @@ static inline void draw_char_styled(int n, int left, int top, int fg, int bg, pr
 
                         int px = left + x_offset + x * scale_x + dx;
                         int py = top + y_offset + y * scale_y + dy;
-                        pixel_set(px, py, colour, 0, DRAWTYPE_DEFAULT);
+                        PUT_PIXEL(px, py, colour);
                     }
                 }
             }
         }
     }
+#undef PUT_PIXEL
+#undef GLYPH_PIXEL
 }
 
 static inline void draw_text(const char *str, unsigned str_len, int x, int y, int col, int left_margin, bool no_scroll, int *out_left, int *out_top, int *out_right)

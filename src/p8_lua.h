@@ -8,7 +8,19 @@
 #ifndef P8_LUA_H
 #ifdef PICO8_PROFILE
 #include <stdint.h>
-typedef struct { const char *name; uint32_t cycles; uint32_t calls; } pico8_prof_entry_t;
+typedef struct { const char *name; uint32_t cycles; uint32_t calls; uint32_t instrs; } pico8_prof_entry_t;
+/* retired instructions (RISC-V minstret; 0 elsewhere): cycles / instructions
+ * tells cache stalls from work */
+static inline uint32_t p8_instret(void)
+{
+#if defined(__riscv)
+    uint32_t v;
+    __asm__ volatile("csrr %0, minstret" : "=r"(v));
+    return v;
+#else
+    return 0;
+#endif
+}
 extern pico8_prof_entry_t pico8_prof[];
 extern int pico8_prof_count;
 #endif

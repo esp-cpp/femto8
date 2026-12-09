@@ -494,7 +494,7 @@ void run_pico8_rom() {
     {
       // cycles spent in the PICO-8 API since the last report, by function;
       // the rest of the wall time is the Lua interpreter (and our flip)
-      const double elapsedCycles = double(now - s_lastReportUs) * 240.0; // 240MHz
+      const double elapsedCycles = double(now - s_lastReportUs) * CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
       uint64_t apiTotal = 0;
       int order[PICO8_PROF_MAX_REPORT];
       int n = 0;
@@ -517,10 +517,30 @@ void run_pico8_rom() {
       pico8_prof_gc_cycles = pico8_prof_gc_steps = pico8_prof_hooks = 0;
       for (int a = 0; a < n; a++) {
         const auto& e = pico8_prof[order[a]];
-        line += fmt::format("{} {:.0f}%/{} ", e.name, 100.0 * double(e.cycles) / elapsedCycles, e.calls);
+        line += fmt::format("{} {:.0f}%/{} cpi {:.1f} ", e.name, 100.0 * double(e.cycles) / elapsedCycles, e.calls,
+                            e.instrs ? double(e.cycles) / e.instrs : 0.0);
       }
       fmt::print("{}\n", line);
-      for (int i = 0; i < pico8_prof_count; i++) { pico8_prof[i].cycles = 0; pico8_prof[i].calls = 0; }
+      for (int i = 0; i < pico8_prof_count; i++) { pico8_prof[i].cycles = 0; pico8_prof[i].calls = 0; pico8_prof[i].instrs = 0; }
+      {
+        extern uint32_t pico8_prof_upd_cyc, pico8_prof_upd_max, pico8_prof_draw_cyc, pico8_prof_draw_max,
+            pico8_prof_render_cyc, pico8_prof_render_max, pico8_prof_ticks, pico8_prof_draws,
+            pico8_prof_slow_ticks, pico8_prof_lag_skips, pico8_prof_gc_max, pico8_prof_upd_ins, pico8_prof_draw_ins;
+        const double us = 1.0 / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+        const double t = pico8_prof_ticks ? pico8_prof_ticks : 1, dr = pico8_prof_draws ? pico8_prof_draws : 1;
+        fmt::print("[PICO8] ticks {} draws {} (lag skips {}), over a frame {}; update avg {:.0f} max {:.0f} us, "
+                   "draw avg {:.0f} max {:.0f} us, render avg {:.0f} max {:.0f} us, gc step max {:.0f} us; cpi update {:.2f} draw {:.2f}\n",
+                   pico8_prof_ticks, pico8_prof_draws, pico8_prof_lag_skips, pico8_prof_slow_ticks,
+                   pico8_prof_upd_cyc * us / t, pico8_prof_upd_max * us, pico8_prof_draw_cyc * us / dr,
+                   pico8_prof_draw_max * us, pico8_prof_render_cyc * us / dr, pico8_prof_render_max * us,
+                   pico8_prof_gc_max * us,
+                   pico8_prof_upd_ins ? double(pico8_prof_upd_cyc) / pico8_prof_upd_ins : 0.0,
+                   pico8_prof_draw_ins ? double(pico8_prof_draw_cyc) / pico8_prof_draw_ins : 0.0);
+        pico8_prof_gc_max = pico8_prof_upd_ins = pico8_prof_draw_ins = 0;
+        pico8_prof_upd_cyc = pico8_prof_upd_max = pico8_prof_draw_cyc = pico8_prof_draw_max = 0;
+        pico8_prof_render_cyc = pico8_prof_render_max = pico8_prof_ticks = pico8_prof_draws = 0;
+        pico8_prof_slow_ticks = pico8_prof_lag_skips = 0;
+      }
     }
 #endif
     s_lastReportUs = now;

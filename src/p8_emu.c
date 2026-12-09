@@ -607,6 +607,30 @@ void p8_render()
     uint8_t transform = m_memory[MEMORY_SCREEN_TRANSFORM];
     uint8_t hc_mode = m_memory[MEMORY_HIGH_COLOUR_MODE];
 
+#ifdef FEMTO8_ESPBOX
+    if (transform == 0 && hc_mode == 0)
+    {
+        /* The usual frame (no screen transform, no high-colour mode): two
+         * pixels a byte through the screen palette, resolved once, instead of
+         * the transform, palette read and colour_index of the loop below for
+         * each of the 16K pixels (2.3 ms a frame on the Tab5). Same output. */
+        uint8_t map[16];
+        for (int i = 0; i < 16; i++)
+            map[i] = (uint8_t)color_index(color_get(PALTYPE_SCREEN, i));
+        /* (and every byte's two output pixels, so one lookup and one
+         * 16-bit store per byte: low nibble first) */
+        uint16_t pairs[256];
+        for (int v = 0; v < 256; v++)
+            pairs[v] = (uint16_t)(map[v & 0xf] | (map[v >> 4] << 8));
+        const uint8_t *src = &m_memory[m_memory[MEMORY_SCREEN_PHYS] << 8];
+        for (int i = 0; i < P8_WIDTH * P8_HEIGHT / 2; i++)
+        {
+            const uint16_t two = pairs[src[i]];
+            memcpy(&output[2 * i], &two, 2);
+        }
+    }
+    else
+#endif
     for (int y = 0; y < P8_HEIGHT; y++)
     {
         for (int x = 0; x < P8_WIDTH; x++)
@@ -635,6 +659,23 @@ void p8_render()
 
     for (int y = 0; y < P8_HEIGHT; y++)
     {
+#if defined(FEMTO8_ESPBOX)
+#if OVERLAY_TRANSPARENT_COLOR != 0
+#error "the overlay row skip below assumes transparent = 0"
+#endif
+        {
+            /* a row with nothing drawn on it (the usual case: no dialog or
+             * icon) is all zero bytes, two transparent pixels each */
+            uint64_t any = 0, w;
+            for (int k = 0; k < 64; k += 8)
+            {
+                memcpy(&w, overlay_mem + y * 64 + k, 8);
+                any |= w;
+            }
+            if (!any)
+                continue;
+        }
+#endif
         for (int x = 0; x < P8_WIDTH; x++)
         {
             int overlay_offset = (x >> 1) + y * 64;
@@ -932,6 +973,18 @@ void p8_flip()
     p8_pace_and_post_flip();
 }
 
+#ifdef PICO8_PROFILE
+#include "esp_cpu.h"
+#include "sdkconfig.h"
+/* per report window: each tick's _update, _draw and render cycles (sum, max),
+ * ticks whose _update + _draw went over the frame period, and _draws skipped
+ * because the cart was behind (not the display-busy skips) */
+uint32_t pico8_prof_upd_cyc, pico8_prof_upd_max, pico8_prof_draw_cyc, pico8_prof_draw_max,
+    pico8_prof_render_cyc, pico8_prof_render_max, pico8_prof_ticks, pico8_prof_draws,
+    pico8_prof_slow_ticks, pico8_prof_lag_skips, pico8_prof_frame_cyc, pico8_prof_upd_ins, pico8_prof_draw_ins;
+#define P8PROF_MAX(m, v) do { if ((v) > (m)) (m) = (v); } while (0)
+#endif
+
 static int p8_main_loop()
 {
     int time_debt = 0;
@@ -941,10 +994,22 @@ static int p8_main_loop()
     {
         const int target_frame_time = 1000 / m_fps;
 
+#ifdef PICO8_PROFILE
+        uint32_t p8i0 = p8_instret();
+        uint32_t p8t0 = esp_cpu_get_cycle_count(), p8tick = 0;
+        pico8_prof_frame_cyc = (uint32_t)((uint64_t)CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 1000000u / m_fps);
+#endif
         int ret = lua_update();
         if (ret != 0)
             return ret;
         updates_since_last_flip++;
+#ifdef PICO8_PROFILE
+        {
+            uint32_t d = esp_cpu_get_cycle_count() - p8t0;
+            pico8_prof_upd_ins += p8_instret() - p8i0;
+            pico8_prof_upd_cyc += d; P8PROF_MAX(pico8_prof_upd_max, d); pico8_prof_ticks++; p8tick = d;
+        }
+#endif
 
         unsigned elapsed = p8_elapsed_time();
 
@@ -960,12 +1025,28 @@ static int p8_main_loop()
             } else
 #endif
             {
+#ifdef PICO8_PROFILE
+            uint32_t p8d0 = esp_cpu_get_cycle_count(), p8di0 = p8_instret();
+#endif
             ret = lua_draw();
             if (ret != 0)
                 return ret;
             time_debt += p8_elapsed_time() - elapsed;
-
+#ifdef PICO8_PROFILE
+            {
+                uint32_t d = esp_cpu_get_cycle_count() - p8d0;
+                pico8_prof_draw_ins += p8_instret() - p8di0;
+                pico8_prof_draw_cyc += d; P8PROF_MAX(pico8_prof_draw_max, d); pico8_prof_draws++; p8tick += d;
+                if (p8tick > pico8_prof_frame_cyc) pico8_prof_slow_ticks++;
+                p8d0 = esp_cpu_get_cycle_count();
+                p8_render();
+                d = esp_cpu_get_cycle_count() - p8d0;
+                pico8_prof_render_cyc += d; P8PROF_MAX(pico8_prof_render_max, d);
+            }
+            p8_pace_and_post_flip();
+#else
             p8_flip();
+#endif
             }
 #ifdef FEMTO8_ESPBOX
             p8_espbox_frame_boundary(); /* no cart code on the stack here */
@@ -980,6 +1061,10 @@ static int p8_main_loop()
 
             updates_since_last_flip = 0;
         } else {
+#ifdef PICO8_PROFILE
+            pico8_prof_lag_skips++;
+            if (p8tick > pico8_prof_frame_cyc) pico8_prof_slow_ticks++;
+#endif
             p8_post_flip();
 #ifdef FEMTO8_ESPBOX
             p8_espbox_frame_boundary();
