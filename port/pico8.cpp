@@ -13,6 +13,10 @@
 // femto8 was written to run once per process; its statics (the Lua state,
 // setjmp buffers, cart flags) are reset between launches through the linker
 // SURROUND symbols in linker.lf, the same way the MGS core does it.
+//
+// As an emulator-SDK core (EMU_SDK_CORE_BUILD: ../sdk) the tasks and the
+// audio lock are the SDK's, and the statics need no reset: every launch
+// loads a fresh copy of the core.
 #include "pico8.hpp"
 
 #include <sdkconfig.h>
@@ -36,12 +40,16 @@ extern uint32_t pico8_prof_gc_cycles, pico8_prof_gc_steps, pico8_prof_hooks;
 #endif
 }
 
-#include <esp_debug_helpers.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 #include <freertos/task.h>
+#if defined(EMU_SDK_CORE_BUILD)
+#include "emu/sdk.hpp"
+#else
+#include <esp_debug_helpers.h>
+#include <freertos/semphr.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -55,29 +63,35 @@ extern uint32_t pico8_prof_gc_cycles, pico8_prof_gc_steps, pico8_prof_hooks;
 // internal RAM as before (PSRAM is much slower on the S3).
 #if CONFIG_IDF_TARGET_ESP32P4
 #define P8_STACK_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define P8_STACK_KIND emu::sdk::memory::Kind::Psram
 #define P8_FAST_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT)
 #else
 #define P8_STACK_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#define P8_STACK_KIND emu::sdk::memory::Kind::Internal
 #define P8_FAST_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #endif
 #include <thread>
 
 extern "C" {
+#if !defined(EMU_SDK_CORE_BUILD)
 // linker.lf SURROUND symbols for libpico8.a's statics
 // (declared as single chars: only their addresses mean anything, and the
 // section bounds are computed as integers below)
 extern char _pico8_bss_start, _pico8_bss_end;
 extern char _pico8_common_start, _pico8_common_end;
 extern char _pico8_data_start, _pico8_data_end;
+#endif
 // femto8's 32-entry RGB565 palette (p8_emu.c)
 extern uint16_t m_colors[32];
 }
 
 // Where the audio goes. esp-box-emu (S3) switches its I2S clock to femto8's
 // 44.1 kHz and queues straight into the BSP's stream. tab5-emu (P4) keeps its
-// DAC at 48 kHz and resamples in BoxEmu::play_audio().
+// DAC at 48 kHz and resamples in BoxEmu::play_audio(). An SDK core plays
+// through the SDK's audio (BoxEmu::play_audio(), which takes what fits) on
+// either, paced by its own sample clock (audioTask).
 #ifndef PICO8_AUDIO_VIA_EMU
-#if CONFIG_IDF_TARGET_ESP32P4
+#if CONFIG_IDF_TARGET_ESP32P4 && !defined(EMU_SDK_CORE_BUILD)
 #define PICO8_AUDIO_VIA_EMU 1
 #else
 #define PICO8_AUDIO_VIA_EMU 0
@@ -113,16 +127,34 @@ namespace {
   std::string s_statePath;
   uint8_t* s_dataSnapshot = nullptr;
 
-  TaskHandle_t s_cartTask = nullptr;
+#if defined(EMU_SDK_CORE_BUILD)
+  // the SDK's tasks and mutex
+  using TaskRef = emu::sdk::task::Task*;
+  using AudioLock = emu::sdk::sync::Mutex*;
+  AudioLock makeLock() { return emu::sdk::sync::mutex(); }
+  void lockAudio(AudioLock m) { emu::sdk::sync::lock(m, emu::sdk::sync::kForever); }
+  void unlockAudio(AudioLock m) { emu::sdk::sync::unlock(m); }
+  void destroyLock(AudioLock m) { emu::sdk::sync::destroy(m); }
+#else
+  using TaskRef = TaskHandle_t;
+  using AudioLock = SemaphoreHandle_t;
+  AudioLock makeLock() { return xSemaphoreCreateMutex(); }
+  void lockAudio(AudioLock m) { xSemaphoreTake(m, portMAX_DELAY); }
+  void unlockAudio(AudioLock m) { xSemaphoreGive(m); }
+  void destroyLock(AudioLock m) { vSemaphoreDelete(m); }
+#endif
+  TaskRef s_cartTask = nullptr;
+#if !defined(EMU_SDK_CORE_BUILD)
   StackType_t* s_cartStack = nullptr;
   StaticTask_t* s_cartTcb = nullptr;
-  TaskHandle_t s_audioTask = nullptr;
+#endif
+  TaskRef s_audioTask = nullptr;
   std::atomic<bool> s_audioRun{false};
   std::atomic<bool> s_audioReady{false}; // femto8's memory exists (between p8_init and p8_shutdown)
   // held by the audio task around each render (which re-checks s_audioReady
   // inside it); the cart task takes it once after clearing the flag, so no
   // render is in flight when p8_shutdown() frees femto8's memory
-  SemaphoreHandle_t s_audioMutex = nullptr;
+  AudioLock s_audioMutex = nullptr;
   std::atomic<bool> s_audioTaskDone{false};
   int16_t* s_audioMono = nullptr;
   int16_t* s_audioStereo = nullptr;
@@ -147,6 +179,7 @@ namespace {
   unsigned s_framesAtReport = 0;
 
 
+#if !defined(EMU_SDK_CORE_BUILD)
   // A section delimited by two linker symbols.
   struct Section {
     uint8_t* begin;
@@ -157,6 +190,7 @@ namespace {
     const uintptr_t e = reinterpret_cast<uintptr_t>(&end);
     return Section{reinterpret_cast<uint8_t*>(b), static_cast<size_t>(e - b)};
   }
+#endif
 
   void logMemory(const char* when) {
     fmt::print("[PICO8] {}: free internal {} B (largest {} B), free PSRAM {} B (largest {} B)\n", when,
@@ -164,6 +198,9 @@ namespace {
                heap_caps_get_free_size(MALLOC_CAP_SPIRAM), heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
   }
 
+#if defined(EMU_SDK_CORE_BUILD)
+  void resetStatics() {} // (a fresh copy of the core every launch)
+#else
   // Put every static of libpico8.a back to its as-linked value. Only valid
   // while none of femto8's tasks exist.
   void resetStatics() {
@@ -182,6 +219,19 @@ namespace {
     memset(bss.begin, 0, bss.size);
     memset(common.begin, 0, common.size);
     memcpy(data.begin, s_dataSnapshot, data.size);
+  }
+#endif
+
+  // The end of a task: a task whose stack was allocated with caps cannot
+  // delete itself, so it parks and deinit_pico8() frees it; an SDK task just
+  // returns (task::join() frees it).
+  void parkTask() {
+#if !defined(EMU_SDK_CORE_BUILD)
+    vTaskSuspend(nullptr);
+    for (;;) {
+      vTaskDelay(portMAX_DELAY);
+    }
+#endif
   }
 
   void cartTask(void*) {
@@ -206,35 +256,41 @@ namespace {
     // the flag, then wait out any render already past its check
     s_audioReady = false;
     if (s_audioMutex) {
-      xSemaphoreTake(s_audioMutex, portMAX_DELAY);
-      xSemaphoreGive(s_audioMutex);
+      lockAudio(s_audioMutex);
+      unlockAudio(s_audioMutex);
     }
     p8_shutdown();
     s_quit = true;
     s_cartTaskDone = true;
-    vTaskSuspend(nullptr);
-    for (;;) {
-      vTaskDelay(portMAX_DELAY);
-    }
+    parkTask();
   }
 
   void audioTask(void*) {
     constexpr size_t CHUNK_BYTES = AUDIO_CHUNK * 2 * sizeof(int16_t);
     size_t queued = CHUNK_BYTES; // nothing pending yet
+#if defined(EMU_SDK_CORE_BUILD)
+    // the sample clock: where the chunks sent so far end, in real time
+    constexpr int64_t CHUNK_US = int64_t(AUDIO_CHUNK) * 1000000 / SAMPLE_RATE;
+    constexpr int64_t AHEAD_US = 3 * CHUNK_US; // (how far ahead it may queue)
+    int64_t clockUs = esp_timer_get_time();
+#endif
     while (s_audioRun) {
       if (s_paused || !s_audioReady) {
         vTaskDelay(pdMS_TO_TICKS(20));
+#if defined(EMU_SDK_CORE_BUILD)
+        clockUs = esp_timer_get_time();
+#endif
         continue;
       }
       if (queued >= CHUNK_BYTES) {
         // what femto8's SDL callback does, fed by hand; the flag is checked
         // again under the mutex the shutdown path synchronizes on
-        xSemaphoreTake(s_audioMutex, portMAX_DELAY);
+        lockAudio(s_audioMutex);
         const bool ready = s_audioReady;
         if (ready) {
           render_sounds(s_audioMono, AUDIO_CHUNK);
         }
-        xSemaphoreGive(s_audioMutex);
+        unlockAudio(s_audioMutex);
         if (!ready) {
           continue;
         }
@@ -250,6 +306,24 @@ namespace {
       // already through the resampler), so it always takes the whole chunk
       BoxEmu::get().play_audio(reinterpret_cast<const uint8_t*>(s_audioStereo), CHUNK_BYTES);
       queued = CHUNK_BYTES;
+#elif defined(EMU_SDK_CORE_BUILD)
+      // the SDK's play() queues what fits and returns the count (a firmware's
+      // may wait for room first, or not): the rest goes next time round,
+      // after a little wait when the queue is full. And never more than
+      // AHEAD_US ahead of the sample clock, whatever play() does: one that
+      // takes everything at once would let this loop spin.
+      queued += BoxEmu::get().play_audio(reinterpret_cast<const uint8_t*>(s_audioStereo) + queued, CHUNK_BYTES - queued);
+      if (queued < CHUNK_BYTES) {
+        vTaskDelay(pdMS_TO_TICKS(3));
+      } else {
+        clockUs += CHUNK_US;
+        const int64_t now = esp_timer_get_time();
+        if (clockUs < now) {
+          clockUs = now; // (behind: the sound ran dry)
+        } else if (clockUs - now > AHEAD_US) {
+          vTaskDelay(pdMS_TO_TICKS((clockUs - now - AHEAD_US) / 1000 + 1));
+        }
+      }
 #else
       // play_audio queues what fits and returns the count; the I2S stream
       // buffer drains at the sample rate, so wait a little when it is full
@@ -261,10 +335,7 @@ namespace {
 #endif
     }
     s_audioTaskDone = true;
-    vTaskSuspend(nullptr);
-    for (;;) {
-      vTaskDelay(portMAX_DELAY);
-    }
+    parkTask();
   }
 
   // Wait for a task to park itself after being asked to stop.
@@ -405,10 +476,20 @@ void init_pico8(const std::string& rom_filename, uint8_t* romdata, size_t rom_da
   box.palette(m_colors, 32);
 
   if (!s_audioMutex) {
-    s_audioMutex = xSemaphoreCreateMutex();
+    s_audioMutex = makeLock();
   }
   s_audioMono = (int16_t*)heap_caps_malloc(AUDIO_CHUNK * sizeof(int16_t), P8_FAST_CAPS);
   s_audioStereo = (int16_t*)heap_caps_malloc(AUDIO_CHUNK * 2 * sizeof(int16_t), P8_FAST_CAPS);
+#if defined(EMU_SDK_CORE_BUILD)
+  // (the SDK allocates the tasks' stacks: P8_STACK_KIND)
+  if (!s_audioMono || !s_audioStereo || !s_audioMutex) {
+    fmt::print("[PICO8] ERROR: out of internal memory\n");
+    heap_caps_free(s_audioMono); s_audioMono = nullptr;
+    heap_caps_free(s_audioStereo); s_audioStereo = nullptr;
+    s_quit = true;
+    return;
+  }
+#else
   s_cartStack = (StackType_t*)heap_caps_malloc(CART_TASK_STACK, P8_STACK_CAPS);
   // (a task control block must be internal: FreeRTOS reaches it from contexts
   // where PSRAM may not be)
@@ -422,6 +503,7 @@ void init_pico8(const std::string& rom_filename, uint8_t* romdata, size_t rom_da
     s_quit = true;
     return;
   }
+#endif
 
   s_emuTaskPrio = uxTaskPriorityGet(nullptr);
   vTaskPrioritySet(nullptr, EMU_TASK_PRIO_WHILE_RUNNING);
@@ -444,10 +526,19 @@ void init_pico8(const std::string& rom_filename, uint8_t* romdata, size_t rom_da
   (void)box.gamepad_state_latched();
   s_audioRun = true;
   // the cart on core 0 (with the emulator loop, which outranks it), audio on core 1
+#if defined(EMU_SDK_CORE_BUILD)
+  // (the SDK's priorities are relative to the caller's, set just above)
+  s_cartTask = emu::sdk::task::start("pico8", cartTask, nullptr, CART_TASK_STACK,
+                                     int32_t(CART_TASK_PRIO) - int32_t(EMU_TASK_PRIO_WHILE_RUNNING), 0, P8_STACK_KIND);
+  s_audioTask = emu::sdk::task::start("pico8_snd", audioTask, nullptr, 4096,
+                                      6 - int32_t(EMU_TASK_PRIO_WHILE_RUNNING), 1, P8_STACK_KIND);
+  if (!s_audioTask) {
+#else
   s_cartTask = xTaskCreateStaticPinnedToCore(cartTask, "pico8", CART_TASK_STACK, nullptr, CART_TASK_PRIO,
                                              s_cartStack, s_cartTcb, 0);
   if (xTaskCreatePinnedToCoreWithCaps(audioTask, "pico8_snd", 4096, nullptr, 6, &s_audioTask, 1, P8_STACK_CAPS) !=
       pdPASS) {
+#endif
     s_audioTask = nullptr;
     s_audioRun = false;
     s_audioTaskDone = true;
@@ -598,6 +689,14 @@ void save_pico8(std::string_view save_path, int save_slot) {
   runStateOp(StateOp::Save, save_path);
 }
 
+bool pico8_save_state(std::string_view path) {
+  return runStateOp(StateOp::Save, path);
+}
+
+bool pico8_load_state(std::string_view path) {
+  return runStateOp(StateOp::Load, path);
+}
+
 std::span<uint8_t> get_pico8_video_buffer() {
   // RGB565 copy of the last frame (for the pause screenshot) in frame_buffer1
   uint16_t* dst = reinterpret_cast<uint16_t*>(BoxEmu::get().frame_buffer1());
@@ -633,6 +732,26 @@ void deinit_pico8() {
     fmt::print("[PICO8] cart task did not stop\n");
 #endif
   }
+#if defined(EMU_SDK_CORE_BUILD)
+  // a task that ended returns (join frees it); one still stuck is killed
+  if (s_cartTask) {
+    if (s_cartTaskDone) {
+      emu::sdk::task::join(s_cartTask);
+    } else {
+      emu::sdk::task::kill(s_cartTask);
+    }
+    s_cartTask = nullptr;
+  }
+  s_audioRun = false;
+  if (s_audioTask) {
+    if (waitFor(s_audioTaskDone, 500)) {
+      emu::sdk::task::join(s_audioTask);
+    } else {
+      emu::sdk::task::kill(s_audioTask);
+    }
+    s_audioTask = nullptr;
+  }
+#else
   if (s_cartTask) {
     vTaskDelete(s_cartTask);
     s_cartTask = nullptr;
@@ -652,10 +771,11 @@ void deinit_pico8() {
   vTaskDelay(pdMS_TO_TICKS(5));
   heap_caps_free(s_cartStack); s_cartStack = nullptr;
   heap_caps_free(s_cartTcb); s_cartTcb = nullptr;
+#endif
   heap_caps_free(s_audioMono); s_audioMono = nullptr;
   heap_caps_free(s_audioStereo); s_audioStereo = nullptr;
   if (s_audioMutex) {
-    vSemaphoreDelete(s_audioMutex);
+    destroyLock(s_audioMutex);
     s_audioMutex = nullptr;
   }
   s_lastFrame = nullptr;
