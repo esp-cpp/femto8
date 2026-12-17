@@ -24,5 +24,9 @@ bool pico8_quit_requested();
 // taken at a frame boundary. Carts' own cartdata() files are separate.
 void load_pico8(std::string_view save_path, int save_slot);
 void save_pico8(std::string_view save_path, int save_slot);
+/// The state at the cart's next frame boundary (the cart paused by
+/// pause_pico8_tasks() runs on to it); true if written / read
+bool pico8_save_state(std::string_view path);
+bool pico8_load_state(std::string_view path);
 
 std::span<uint8_t> get_pico8_video_buffer();
